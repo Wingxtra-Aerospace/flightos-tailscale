@@ -1,0 +1,108 @@
+name: Build and publish
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  app:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: python -m py_compile app/main.py
+      - run: python -m unittest discover -s tests -v
+
+  image:
+    needs: app
+    strategy:
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - name: Version
+        id: version
+        run: |
+          if [ "$GITHUB_REF_TYPE" = tag ]; then echo "version=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
+          else echo "version=0.0.0-dev.${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"; fi
+      - name: Build
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/${{ matrix.arch }}
+          build-args: VERSION=${{ steps.version.outputs.version }}
+          load: true
+          tags: tailscale:${{ matrix.arch }}
+          cache-from: type=gha,scope=${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.arch }}
+      - name: Smoke test
+        run: |
+          docker run -d --name tailscale --cap-add NET_ADMIN --cap-add NET_RAW --device /dev/net/tun \
+            -p 8075:8075 tailscale:${{ matrix.arch }}
+          for i in $(seq 1 20); do curl -fsS http://127.0.0.1:8075/health && break; sleep 1; done
+          curl -fsS http://127.0.0.1:8075/register_service
+          curl -fsS http://127.0.0.1:8075/ | grep -q "Get a login link"
+          for i in $(seq 1 20); do
+            curl -fsS http://127.0.0.1:8075/status | grep -q '"state": "Not signed in"' && break; sleep 1
+          done
+          curl -fsS http://127.0.0.1:8075/status | tee /dev/stderr | grep -q '"state": "Not signed in"'
+          docker exec tailscale ip link show tailscale0
+          docker inspect -f '{{ index .Config.Labels "version" }}' tailscale:${{ matrix.arch }} \
+            | grep -qx "${{ steps.version.outputs.version }}"
+          docker logs tailscale 2>&1 | tail -20
+          docker rm -f tailscale
+      - uses: docker/login-action@v3
+        if: github.event_name != 'pull_request'
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Push
+        if: github.event_name != 'pull_request'
+        run: |
+          IMAGE="ghcr.io/${GITHUB_REPOSITORY,,}"
+          # Named by version, not commit: a branch push and a tag push of one commit build different labels
+          docker tag tailscale:${{ matrix.arch }} "$IMAGE:${{ steps.version.outputs.version }}-${{ matrix.arch }}"
+          docker push "$IMAGE:${{ steps.version.outputs.version }}-${{ matrix.arch }}"
+
+  manifest:
+    if: github.event_name != 'pull_request'
+    needs: image
+    runs-on: ubuntu-24.04
+    permissions:
+      packages: write
+    steps:
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Publish combined manifest
+        run: |
+          IMAGE="ghcr.io/${GITHUB_REPOSITORY,,}"
+          # The FlightOS extension store lists only semver tags
+          if [ "$GITHUB_REF_TYPE" = tag ]; then
+            VERSION="${GITHUB_REF_NAME#v}"
+            TAG="$VERSION"
+          else
+            VERSION="0.0.0-dev.${GITHUB_SHA::7}"
+            TAG="sha-$GITHUB_SHA"
+          fi
+          docker buildx imagetools create --tag "$IMAGE:$TAG" "$IMAGE:$VERSION-amd64" "$IMAGE:$VERSION-arm64"
