@@ -25,6 +25,11 @@ DEFAULT_OPTIONS: Dict[str, Any] = {"tun": "tailscale0", "port": 41641}
 # Tailscale turns device names into DNS labels
 HOSTNAME_PATTERN = re.compile(r"^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?$")
 LOGIN_TIMEOUT = "60s"
+NET_DIR = Path("/sys/class/net")
+BLOCKED = (
+    "{tun} is in use by another Tailscale on this vehicle, probably one installed on the host. "
+    "The extension starts by itself once that one stops (sudo systemctl disable --now tailscaled)."
+)
 
 STATES = {
     "NoState": "Starting",
@@ -41,6 +46,11 @@ def load_options() -> Dict[str, Any]:
     if OPTIONS_FILE.exists():
         options.update(json.loads(OPTIONS_FILE.read_text(encoding="utf-8")))
     return options
+
+
+def tun_in_use(tun: str) -> bool:
+    # The kernel deletes a TUN interface when the process holding it exits, so an existing one has another owner
+    return tun != "userspace-networking" and (NET_DIR / tun).exists()
 
 
 def tailscaled_command(options: Dict[str, Any]) -> List[str]:
@@ -114,16 +124,28 @@ class Daemon:
         self.process: Optional["subprocess.Popen[bytes]"] = None
         self.log: Deque[str] = deque(maxlen=200)
         self.started_at = 0.0
+        self.checked_at = 0.0
         self.restarts = 0
+        self.blocked = ""
         self.lock = threading.Lock()
 
     def start(self) -> None:
         with self.lock:
             if self.process is not None and self.process.poll() is None:
                 return
+            options = load_options()
+            self.checked_at = time.monotonic()
+            if tun_in_use(options["tun"]):
+                # Starting anyway would fail, and tailscaled's startup cleanup strips the other instance's addresses
+                if not self.blocked:
+                    self.log.append(f"--- {options['tun']} is in use by another Tailscale, waiting for it to stop ---")
+                self.blocked = BLOCKED.format(tun=options["tun"])
+                self.process = None
+                return
+            self.blocked = ""
             Path(SOCKET).parent.mkdir(parents=True, exist_ok=True)
             self.process = subprocess.Popen(  # pylint: disable=consider-using-with
-                tailscaled_command(load_options()),
+                tailscaled_command(options),
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
             )
@@ -146,6 +168,8 @@ class Daemon:
                 time.sleep(5)
             self.restarts += 1
             self.log.append(f"--- tailscaled exited with code {code}, restarting ---")
+            self.start()
+        elif self.blocked and time.monotonic() - self.checked_at > 10:
             self.start()
 
     def stop(self) -> None:
@@ -282,6 +306,8 @@ onsubmit="return confirm('Sign this vehicle out? It stays unreachable through Ta
 
 def status_rows(summary: Dict[str, Any]) -> str:
     rows = [("State", summary["state"], "ok" if summary["running"] else "warn")]
+    if DAEMON.blocked:
+        rows.append(("Waiting", DAEMON.blocked, "warn"))
     for label, key in (("Device", "dns_name"), ("Tailnet", "tailnet"), ("Signed in as", "user")):
         if summary.get(key):
             rows.append((label, summary[key], ""))
@@ -370,7 +396,7 @@ class Handler(BaseHTTPRequestHandler):
             }
             self._send(json.dumps(service).encode(), "application/json")
         elif path == "/status":
-            self._send(json.dumps(summarize(read_status())).encode(), "application/json")
+            self._send(json.dumps({**summarize(read_status()), "blocked": DAEMON.blocked}).encode(), "application/json")
         elif path in ("/", "/index.html"):
             self._send(render_page())
         else:

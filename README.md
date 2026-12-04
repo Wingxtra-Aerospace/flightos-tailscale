@@ -28,8 +28,9 @@ extension updates and FlightOS updates.
 
 ## Running next to a host install of Tailscale
 
-A vehicle that already runs Tailscale on the host owns `tailscale0` and UDP port 41641. To try the
-extension alongside it, put this in `/usr/blueos/extensions/wingxtra-tailscale/options.json` and restart the
+A vehicle that already runs Tailscale on the host owns `tailscale0` and UDP port 41641. While it does, the
+extension leaves it alone: its page says it is waiting, and it starts by itself once the host Tailscale
+stops. To try the extension alongside it, put this in `/usr/blueos/extensions/wingxtra-tailscale/options.json` and restart the
 extension:
 
 ```json

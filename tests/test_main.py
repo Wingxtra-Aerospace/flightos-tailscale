@@ -45,6 +45,42 @@ class CommandTest(unittest.TestCase):
         self.assertIn(f"--timeout={main.LOGIN_TIMEOUT}", command)
 
 
+class TunInUseTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.directory = tempfile.TemporaryDirectory()  # pylint: disable=consider-using-with
+        self.addCleanup(self.directory.cleanup)
+        for patcher in (
+            mock.patch.object(main, "NET_DIR", Path(self.directory.name)),
+            mock.patch.object(main, "OPTIONS_FILE", Path(self.directory.name) / "options.json"),
+            mock.patch.object(main, "SOCKET", str(Path(self.directory.name) / "run" / "tailscaled.sock")),
+        ):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def test_existing_interface_belongs_to_another_tailscale(self) -> None:
+        self.assertFalse(main.tun_in_use("tailscale0"))
+        (Path(self.directory.name) / "tailscale0").mkdir()
+        self.assertTrue(main.tun_in_use("tailscale0"))
+        self.assertFalse(main.tun_in_use("userspace-networking"))
+
+    def test_daemon_waits_instead_of_fighting_for_the_interface(self) -> None:
+        (Path(self.directory.name) / "tailscale0").mkdir()
+        daemon = main.Daemon()
+        with mock.patch.object(main.subprocess, "Popen") as popen:
+            daemon.start()
+            daemon.start()
+            popen.assert_not_called()
+            self.assertIn("tailscale0 is in use", daemon.blocked)
+            self.assertEqual(sum("in use" in line for line in daemon.log), 1)
+
+            (Path(self.directory.name) / "tailscale0").rmdir()
+            daemon.checked_at -= 11
+            with mock.patch.object(main.threading, "Thread"):
+                daemon.supervise()
+            popen.assert_called_once()
+            self.assertEqual(daemon.blocked, "")
+
+
 class OptionsTest(unittest.TestCase):
     def test_options_file_overrides_the_defaults(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
